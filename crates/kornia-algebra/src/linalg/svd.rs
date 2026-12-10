@@ -18,7 +18,9 @@ mod impl_f32 {
     const CSTAR: f32 = 0.923_879_5;
     const SSTAR: f32 = 0.382_683_43;
     const SVD3_EPSILON: f32 = 1e-6;
-    const JACOBI_TOLERANCE: f32 = 1e-6;
+    // Off-diagonal magnitude of AᵀA, relative to its diagonal magnitude, below
+    // which the Jacobi sweeps stop.
+    const JACOBI_TOLERANCE: f32 = 1e-5;
     const MAX_SWEEPS: usize = 4;
 
     #[derive(Debug, Clone)]
@@ -250,8 +252,11 @@ mod impl_f32 {
             conjugate_yz(&mut s, &mut q);
             conjugate_xz(&mut s, &mut q);
 
-            let off_diag_norm_sq = s.m_10 * s.m_10 + s.m_20 * s.m_20 + s.m_21 * s.m_21;
-            if off_diag_norm_sq < JACOBI_TOLERANCE {
+            // Relative to the diagonal, so the stop does not depend on the scale
+            // of the input.
+            let off_diag = s.m_10.abs() + s.m_20.abs() + s.m_21.abs();
+            let diag = s.m_00.abs() + s.m_11.abs() + s.m_22.abs();
+            if off_diag <= JACOBI_TOLERANCE * diag {
                 break;
             }
         }
@@ -458,11 +463,59 @@ mod impl_f32 {
         QR3 { q, r }
     }
 
+    /// Power-of-two factors `(down, up)` that bring the largest entry of `a`
+    /// into [0.5, 1), and back. Multiplying by them is exact, so the SVD of the
+    /// scaled matrix has the same `U` and `V` and its `S` scales back exactly.
+    /// `(1, 1)` when the largest entry is zero, subnormal, infinite or NaN.
+    #[inline(always)]
+    fn scale_factors(a: &Mat3F32) -> (f32, f32) {
+        // The bits of |x| order like |x|, so an integer max finds the largest
+        // magnitude without the NaN handling of `f32::max`.
+        let max_bits = a
+            .to_cols_array()
+            .iter()
+            .fold(0u32, |m, x| m.max(x.to_bits() & 0x7fff_ffff));
+        // Biased exponent; 0 is zero or subnormal, 255 is infinite or NaN.
+        let biased = (max_bits >> 23) as i32;
+        if biased == 0 || biased == 255 {
+            return (1.0, 1.0);
+        }
+        // Exponent that maps the largest entry into [0.5, 1), clamped so both
+        // 2^-e and 2^e are normal floats.
+        let e = (biased - 126).clamp(-126, 126);
+        (
+            f32::from_bits(((127 - e) as u32) << 23),
+            f32::from_bits(((127 + e) as u32) << 23),
+        )
+    }
+
+    /// SVD of a 3x3 matrix: `a = U * S * V^T`.
+    ///
+    /// # Arguments
+    ///
+    /// * `a` - The matrix to decompose.
+    ///
+    /// # Returns
+    ///
+    /// An [`SVD3Set`] with orthonormal `U`, a rotation `V` and `S` holding the
+    /// singular values on its diagonal, non-negative and in descending order.
+    /// The input is first scaled by a power of two so its largest entry is in
+    /// [0.5, 1), which makes the result independent of the input scale for
+    /// entries between about 1e-38 and 1e38 in magnitude.
+    ///
+    /// # Errors
+    ///
+    /// This function is infallible.
     pub fn svd3(a: &Mat3F32) -> SVD3Set {
-        let at_a = a.transpose() * *a;
+        // The Givens parameters and the QR step square entries and use an
+        // absolute threshold, which only behave the same at every input scale
+        // once the input is brought near 1.
+        let (down, up) = scale_factors(a);
+        let a = *a * down;
+        let at_a = a.transpose() * a;
         let mut v = jacobi_eigenanalysis(Symmetric3x3::from_mat3x3(&at_a));
         // Compute B = A * V
-        let mut b = *a * v;
+        let mut b = a * v;
 
         // Sort the singular values
         sort_singular_values(&mut b, &mut v);
@@ -491,7 +544,7 @@ mod impl_f32 {
         s_x.x = s_x.x.abs();
         s_y.y = s_y.y.abs();
         s_z.z = s_z.z.abs();
-        s = Mat3F32::from_cols(s_x, s_y, s_z);
+        s = Mat3F32::from_cols(s_x, s_y, s_z) * up;
 
         // Return the SVD result
         SVD3Set { u, s, v }
@@ -1117,6 +1170,45 @@ mod tests {
         for _ in 0..1000 {
             let values: [f32; 9] = std::array::from_fn(|_| next());
             assert_s_matches_reference_f32(&Mat3F32::from_cols_array(&values));
+        }
+    }
+
+    #[test]
+    fn test_svd3_f32_accuracy_is_scale_independent() {
+        // A = U · diag(sigma) · Vᵀ with known rotations, so the singular values
+        // are known independently of the solver. Built in f64, then rounded.
+        let u = Mat3F64::from_quat(QuatF64::from_xyzw(0.3, -0.5, 0.2, 0.8).normalize());
+        let v = Mat3F64::from_quat(QuatF64::from_xyzw(-0.6, 0.1, 0.4, 0.7).normalize());
+        for s_ref in [[3.0, 2.0, 0.5], [3.0, 2.0, 0.0]] {
+            let a = u
+                * Mat3F64::from_diagonal(Vec3F64::new(s_ref[0], s_ref[1], s_ref[2]))
+                * v.transpose();
+            for scale in [1e-36, 1e-30, 1e-12, 1e-6, 1e-2, 1.0, 1e3, 1e12, 1e30, 1e36] {
+                let values = (a * scale).to_cols_array().map(|x| x as f32);
+                let m = Mat3F32::from_cols_array(&values);
+                let svd = svd3_f32(&m);
+                // Errors relative to the largest singular value, so a zero one is checked too.
+                let s = svd.s();
+                let got = [s.x_axis().x, s.y_axis().y, s.z_axis().z];
+                for i in 0..3 {
+                    let err = (got[i] as f64 / scale - s_ref[i]).abs() / s_ref[0];
+                    assert!(
+                        err < 1e-5,
+                        "scale {scale}: singular value {i} error {err} (relative to the largest)"
+                    );
+                }
+                // S must be diagonal: reconstruction alone holds for any orthonormal V.
+                let off_diag = (s.x_axis().y.abs()
+                    + s.x_axis().z.abs()
+                    + s.y_axis().x.abs()
+                    + s.y_axis().z.abs()
+                    + s.z_axis().x.abs()
+                    + s.z_axis().y.abs()) as f64;
+                assert!(
+                    off_diag / (s_ref[0] * scale) < 1e-4,
+                    "scale {scale}: off-diagonal of S {off_diag}"
+                );
+            }
         }
     }
 
